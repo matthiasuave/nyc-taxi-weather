@@ -1,0 +1,12 @@
+.venv/
+data/
+dbt/target/
+dbt/logs/
+dbt/dbt_packages/
+dbt/.user.yml
+__pycache__/
+*.pyc
+.DS_Store
+
+# The exercise brief stays out of the repo.
+Data Engineering Lead_ Technical Exercise.md

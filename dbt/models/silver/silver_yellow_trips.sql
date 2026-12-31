@@ -1,0 +1,35 @@
+-- Silver: clean trips, one row per trip_id.
+-- Suspicious but plausible rows are kept and flagged (has_*, is_*), not dropped.
+select
+    trip_id,
+    vendor_id,
+    pickup_at,
+    dropoff_at,
+    date_trunc('hour', pickup_at)                              as pickup_hour,
+    date_diff('second', pickup_at, dropoff_at) / 60.0          as trip_duration_minutes,
+    passenger_count,
+    trip_distance_miles,
+    rate_code_id,
+    is_store_and_forward,
+    pickup_location_id,
+    dropoff_location_id,
+    payment_type_id,
+    fare_amount,
+    extra_amount,
+    mta_tax_amount,
+    tip_amount,
+    tolls_amount,
+    improvement_surcharge_amount,
+    congestion_surcharge_amount,
+    airport_fee_amount,
+    cbd_congestion_fee_amount,
+    total_amount,
+    is_reversed,
+    {{ is_tip_outlier() }}                                     as is_tip_outlier,
+    {{ is_tip_eligible() }}                                    as is_tip_eligible,
+    passenger_count is null or rate_code_id is null            as has_missing_trip_metadata,
+    _source_file,
+    _source_period,
+    _loaded_at
+from {{ ref('silver_trips_validated') }}
+where reject_reason is null

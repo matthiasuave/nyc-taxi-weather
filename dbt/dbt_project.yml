@@ -1,0 +1,34 @@
+name: nyc_taxi_weather
+config-version: 2
+profile: nyc_taxi_weather
+clean-targets: ["target", "dbt_packages", "logs"]
+
+vars:
+  # Data-quality thresholds, overridable with: dbt build --vars '{...}'
+  max_trip_duration_hours: 12
+  max_trip_distance_miles: 250
+  max_fare_amount: 1000
+  # A tip above the fare AND above this many USD is an outlier, not a gratuity.
+  tip_outlier_floor: 20
+  # mm per hour, American Meteorological Society bands: light < 2.5, moderate 2.5-7.6, heavy > 7.6.
+  moderate_rain_mm_per_hour: 2.5
+  heavy_rain_mm_per_hour: 7.6
+  # Warn if more than this share of a month's trips is rejected.
+  max_reject_rate: 0.05
+
+models:
+  nyc_taxi_weather:
+    +materialized: table
+    bronze:
+      +schema: bronze
+      +docs: { node_color: "#cd7f32" }
+    silver:
+      +schema: silver
+      +docs: { node_color: "#a8a9ad" }
+    gold:
+      +schema: gold
+      +docs: { node_color: "#d4af37" }
+
+seeds:
+  nyc_taxi_weather:
+    +schema: reference

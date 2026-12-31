@@ -1,0 +1,38 @@
+version: 2
+
+macros:
+  - name: trip_reject_reason
+    description: >
+      Data-quality policy for trip rows: returns the first failing rule
+      (missing_timestamp, duplicate, negative_amount, pickup_outside_file_period,
+      dropoff_before_pickup, zero_duration, duration_too_long, unknown_location_id,
+      zero_fare, implausible_fare, implausible_distance) or null for a clean row.
+      Unit-tested in models/silver/_silver.yml (trip_reject_rules).
+  - name: is_tip_outlier
+    description: Tip larger than the fare and above var tip_outlier_floor; a keyed-in amount, not a gratuity.
+  - name: is_tip_eligible
+    description: >
+      Credit card, known rate code, not reversed, not a tip outlier: the trips on
+      which tip % is meaningful. Unit-tested in models/silver/_silver.yml (tip_eligibility).
+  - name: weather_condition
+    description: Dry / Light rain / Moderate rain / Heavy rain / Snow for one hour. Unit-tested via dim_weather_hour.
+    arguments:
+      - name: snowfall_cm
+        type: column or expression
+      - name: precipitation_mm
+        type: column or expression
+  - name: temperature_band
+    description: 10°C bands, numbered so they sort in temperature order.
+    arguments:
+      - name: temperature_c
+        type: column or expression
+  - name: is_weekend
+    description: True on Saturday and Sunday.
+    arguments:
+      - name: ts
+        type: timestamp column or expression
+  - name: day_type
+    description: "'Weekend' or 'Weekday'."
+    arguments:
+      - name: ts
+        type: timestamp column or expression

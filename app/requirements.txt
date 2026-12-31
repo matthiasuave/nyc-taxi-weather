@@ -1,0 +1,6 @@
+# Hosted dashboard only (e.g. Streamlit Community Cloud): reads app/snapshot/, no warehouse.
+# Streamlit Cloud uses this file, next to app.py, instead of the full requirements.txt.
+streamlit==1.51.0
+pandas==2.3.3
+altair==5.5.0
+pyarrow==21.0.0

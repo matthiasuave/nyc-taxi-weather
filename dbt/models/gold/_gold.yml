@@ -1,0 +1,227 @@
+version: 2
+
+models:
+  - name: dim_zone
+    description: Taxi zone dimension. Grain one row per TLC LocationID (1-265).
+    columns:
+      - name: location_id
+        data_tests: [unique, not_null]
+      - name: borough
+        description: Manhattan, Brooklyn, Queens, Bronx, Staten Island, EWR (Newark airport), Unknown (264) or Outside NYC (265).
+        data_tests: [not_null]
+
+  - name: dim_borough
+    description: Borough dimension. Grain one row per borough label used in dim_zone.
+    columns:
+      - name: borough
+        data_tests: [unique, not_null]
+
+  - name: dim_weather_hour
+    description: >
+      Hourly weather dimension (single observation point for all of NYC).
+      Grain: one row per local wall-clock hour.
+    columns:
+      - name: weather_hour
+        data_tests: [unique, not_null]
+      - name: weather_condition
+        description: >
+          Snow if any snowfall in the hour; otherwise Heavy rain if precipitation
+          > 7.6 mm, Moderate rain if >= 2.5 mm, Light rain if > 0, else Dry (AMS bands).
+          No hour in Jan-Mar 2026 was heavy rain.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [Dry, Light rain, Moderate rain, Heavy rain, Snow]
+      - name: temperature_band
+        data_tests: [not_null]
+      - name: day_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [Weekday, Weekend]
+
+  - name: fct_yellow_trips
+    description: >
+      Trip fact. Grain: one row per clean yellow taxi trip from silver. Includes
+      reversed trips (flag `is_reversed`) so demand counts are complete; fare
+      and tip metrics must filter on `is_reversed` / `is_tip_eligible`.
+    columns:
+      - name: trip_id
+        data_tests: [unique, not_null]
+      - name: pickup_location_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_zone')
+                field: location_id
+      - name: dropoff_location_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_zone')
+                field: location_id
+      - name: pickup_borough
+        description: Borough of the pickup zone (denormalised from dim_zone).
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_borough')
+                field: borough
+      - name: pickup_hour
+        description: Join key to dim_weather_hour. The relationships test guarantees every trip has weather.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_weather_hour')
+                field: weather_hour
+      - name: tip_pct_of_fare
+        description: tip_amount / fare_amount for tip-eligible trips, else null. For aggregates prefer sum(tip) / sum(fare).
+      - name: payment_type_name
+        data_tests: [not_null]
+
+  - name: mart_borough_hourly_demand
+    description: >
+      Additive mart. Grain: one row per (pickup_borough, weather_hour), including
+      hours with zero pickups (complete spine). Ratios must be recomputed from
+      the sums.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [pickup_borough, weather_hour]
+    columns:
+      - name: trip_count
+        description: All clean trips, including reversed ones (demand).
+      - name: fare_trip_count
+        description: Trips used for fare metrics (not reversed).
+      - name: tip_base_fare_sum
+        description: Sum of fare_amount over tip-eligible trips; denominator for tip %.
+
+  - name: rpt_weather_effect
+    description: >
+      Reporting model behind the dashboard. Grain: (pickup_borough, hour_of_day,
+      day_type, weather_condition); day_type has an 'All days' roll-up.
+      `hours_observed` is the sample size: treat cells with few hours (Snow and
+      Moderate rain especially) with caution.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [pickup_borough, hour_of_day, day_type, weather_condition]
+    columns:
+      - name: avg_trips_per_hour
+        description: Demand. Trips per hour averaged over all hours in that weather condition (zero-trip hours included).
+      - name: avg_fare
+        description: Mean fare_amount (base fare) of non-reversed trips, USD.
+      - name: tip_pct_of_fare
+        description: sum(tip) / sum(fare) over tip-eligible trips (credit card, not reversed, not a tip outlier).
+        data_tests:
+          # Small trips can tip > 100% of a $3 fare, so tip % is only bounded on cells with a real sample.
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 1
+              config:
+                where: "tip_eligible_trip_count >= 30"
+
+  - name: rpt_weather_effect_vs_dry
+    description: >
+      Each cell of rpt_weather_effect compared with its dry baseline. Weekday and
+      Weekend cells use the Dry cell of the same borough, hour of day and day type.
+      'All days' cells combine those two, weighting each day type's dry demand by
+      the wet hours that fell on it. Cells without a dry baseline are left out.
+      The *_x_* columns add up, so any selection rolls up as sum / sum (the
+      *_vs_dry metrics). Always filter on day_type: 'All days' repeats the other two.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [pickup_borough, hour_of_day, day_type, weather_condition]
+      - dbt_utils.expression_is_true:
+          arguments:
+            # The baseline compared with itself: index 1 (or null for zero demand), no differences.
+            expression: >
+              weather_condition <> 'Dry' or (
+                coalesce(demand_index_vs_dry, 1) = 1
+                and coalesce(avg_fare_diff_vs_dry, 0) = 0
+                and coalesce(tip_pct_diff_vs_dry, 0) = 0)
+    columns:
+      - name: dry_hours_observed
+        description: Hours behind the dry baseline ('All days' takes the smaller of the two day types).
+        data_tests: [not_null]
+      - name: avg_trips_per_hour_dry
+        description: Dry-baseline demand. For 'All days', weighted by the wet hours on each day type.
+      - name: demand_index_vs_dry
+        description: avg_trips_per_hour / avg_trips_per_hour_dry. 1.10 = 10% more trips than in dry weather. Null when dry demand is 0.
+      - name: avg_fare_diff_vs_dry
+        description: Average fare minus the dry baseline's, USD.
+      - name: tip_pct_diff_vs_dry
+        description: Tip % of fare minus the dry baseline's, as a fraction (0.01 = 1 percentage point).
+      - name: fare_diff_x_trips
+        description: avg_fare_diff_vs_dry weighted by trip_count. Additive.
+      - name: tip_diff_x_tip_trips
+        description: tip_pct_diff_vs_dry weighted by tip_eligible_trip_count. Additive.
+      - name: period_start_at
+        description: First hour of the data; only there because MetricFlow needs a time column.
+
+unit_tests:
+  - name: comparison_with_dry_baseline
+    description: >
+      Weekday and Weekend cells use the Dry cell of the same borough, hour and
+      day type; other boroughs' baselines are never used; cells without a
+      baseline are dropped; a zero baseline gives no index (not infinity).
+      'All days' is rebuilt from the day types: Manhattan 08:00 snow fell 3
+      weekday hours and 1 weekend hour, so its dry baseline is
+      (3 x 100 + 1 x 300) / 4 = 150 and the index (3 x 80 + 1 x 210) / 600 = 0.75.
+      Comparing with the all-days dry average (175) would give 0.64.
+    model: rpt_weather_effect_vs_dry
+    given:
+      - input: ref('rpt_weather_effect')
+        rows:
+          - {pickup_borough: Manhattan, hour_of_day: 8, day_type: Weekday,  weather_condition: Dry,  hours_observed: 20, trip_count: 2000, tip_eligible_trip_count: 1000, avg_trips_per_hour: 100, avg_fare: 20.0, tip_pct_of_fare: 0.25}
+          - {pickup_borough: Manhattan, hour_of_day: 8, day_type: Weekend,  weather_condition: Dry,  hours_observed: 12, trip_count: 3600, tip_eligible_trip_count: 1800, avg_trips_per_hour: 300, avg_fare: 30.0, tip_pct_of_fare: 0.25}
+          - {pickup_borough: Manhattan, hour_of_day: 8, day_type: Weekday,  weather_condition: Snow, hours_observed: 3,  trip_count: 240,  tip_eligible_trip_count: 100,  avg_trips_per_hour: 80,  avg_fare: 21.0, tip_pct_of_fare: 0.25}
+          - {pickup_borough: Manhattan, hour_of_day: 8, day_type: Weekend,  weather_condition: Snow, hours_observed: 1,  trip_count: 210,  tip_eligible_trip_count: 60,   avg_trips_per_hour: 210, avg_fare: 34.0, tip_pct_of_fare: 0.375}
+          - {pickup_borough: Manhattan, hour_of_day: 8, day_type: All days, weather_condition: Snow, hours_observed: 4,  trip_count: 450,  tip_eligible_trip_count: 160,  avg_trips_per_hour: 112.5, avg_fare: 99.0, tip_pct_of_fare: 0.9}
+          - {pickup_borough: Manhattan, hour_of_day: 9, day_type: Weekday,  weather_condition: Snow, hours_observed: 2,  trip_count: 40,   tip_eligible_trip_count: 10,   avg_trips_per_hour: 20,  avg_fare: 18.0, tip_pct_of_fare: 0.2}
+          - {pickup_borough: Queens,    hour_of_day: 8, day_type: Weekday,  weather_condition: Dry,  hours_observed: 20, trip_count: 200,  tip_eligible_trip_count: 100,  avg_trips_per_hour: 10,  avg_fare: 30.0, tip_pct_of_fare: 0.1}
+          - {pickup_borough: Bronx,     hour_of_day: 8, day_type: Weekday,  weather_condition: Dry,  hours_observed: 3,  trip_count: 0,    tip_eligible_trip_count: 0,    avg_trips_per_hour: 0,   avg_fare: null, tip_pct_of_fare: null}
+          - {pickup_borough: Bronx,     hour_of_day: 8, day_type: Weekday,  weather_condition: Snow, hours_observed: 2,  trip_count: 6,    tip_eligible_trip_count: 2,    avg_trips_per_hour: 3,   avg_fare: 12.0, tip_pct_of_fare: 0.1}
+      - input: ref('dim_weather_hour')
+        rows:
+          - {weather_hour: "2026-01-01 00:00:00"}
+    expect:
+      rows:
+        - {pickup_borough: Manhattan, hour_of_day: 8, day_type: Weekday,  weather_condition: Dry,  hours_observed: 20, dry_hours_observed: 20, avg_trips_per_hour: 100,   avg_trips_per_hour_dry: 100, demand_index_vs_dry: 1.0,  avg_fare_diff_vs_dry: 0.0,  tip_pct_diff_vs_dry: 0.0,      fare_diff_x_trips: 0.0,    tip_diff_x_tip_trips: 0.0}
+        - {pickup_borough: Manhattan, hour_of_day: 8, day_type: Weekend,  weather_condition: Dry,  hours_observed: 12, dry_hours_observed: 12, avg_trips_per_hour: 300,   avg_trips_per_hour_dry: 300, demand_index_vs_dry: 1.0,  avg_fare_diff_vs_dry: 0.0,  tip_pct_diff_vs_dry: 0.0,      fare_diff_x_trips: 0.0,    tip_diff_x_tip_trips: 0.0}
+        - {pickup_borough: Manhattan, hour_of_day: 8, day_type: All days, weather_condition: Dry,  hours_observed: 32, dry_hours_observed: 12, avg_trips_per_hour: 175,   avg_trips_per_hour_dry: 175, demand_index_vs_dry: 1.0,  avg_fare_diff_vs_dry: 0.0,  tip_pct_diff_vs_dry: 0.0,      fare_diff_x_trips: 0.0,    tip_diff_x_tip_trips: 0.0}
+        - {pickup_borough: Manhattan, hour_of_day: 8, day_type: Weekday,  weather_condition: Snow, hours_observed: 3,  dry_hours_observed: 20, avg_trips_per_hour: 80,    avg_trips_per_hour_dry: 100, demand_index_vs_dry: 0.8,  avg_fare_diff_vs_dry: 1.0,  tip_pct_diff_vs_dry: 0.0,      fare_diff_x_trips: 240.0,  tip_diff_x_tip_trips: 0.0}
+        - {pickup_borough: Manhattan, hour_of_day: 8, day_type: Weekend,  weather_condition: Snow, hours_observed: 1,  dry_hours_observed: 12, avg_trips_per_hour: 210,   avg_trips_per_hour_dry: 300, demand_index_vs_dry: 0.7,  avg_fare_diff_vs_dry: 4.0,  tip_pct_diff_vs_dry: 0.125,    fare_diff_x_trips: 840.0,  tip_diff_x_tip_trips: 7.5}
+        - {pickup_borough: Manhattan, hour_of_day: 8, day_type: All days, weather_condition: Snow, hours_observed: 4,  dry_hours_observed: 12, avg_trips_per_hour: 112.5, avg_trips_per_hour_dry: 150, demand_index_vs_dry: 0.75, avg_fare_diff_vs_dry: 2.4,  tip_pct_diff_vs_dry: 0.046875, fare_diff_x_trips: 1080.0, tip_diff_x_tip_trips: 7.5}
+        - {pickup_borough: Queens,    hour_of_day: 8, day_type: Weekday,  weather_condition: Dry,  hours_observed: 20, dry_hours_observed: 20, avg_trips_per_hour: 10,    avg_trips_per_hour_dry: 10,  demand_index_vs_dry: 1.0,  avg_fare_diff_vs_dry: 0.0,  tip_pct_diff_vs_dry: 0.0,      fare_diff_x_trips: 0.0,    tip_diff_x_tip_trips: 0.0}
+        - {pickup_borough: Queens,    hour_of_day: 8, day_type: All days, weather_condition: Dry,  hours_observed: 20, dry_hours_observed: 20, avg_trips_per_hour: 10,    avg_trips_per_hour_dry: 10,  demand_index_vs_dry: 1.0,  avg_fare_diff_vs_dry: 0.0,  tip_pct_diff_vs_dry: 0.0,      fare_diff_x_trips: 0.0,    tip_diff_x_tip_trips: 0.0}
+        - {pickup_borough: Bronx,     hour_of_day: 8, day_type: Weekday,  weather_condition: Dry,  hours_observed: 3,  dry_hours_observed: 3,  avg_trips_per_hour: 0,     avg_trips_per_hour_dry: 0,   demand_index_vs_dry: null, avg_fare_diff_vs_dry: null, tip_pct_diff_vs_dry: null,     fare_diff_x_trips: null,   tip_diff_x_tip_trips: null}
+        - {pickup_borough: Bronx,     hour_of_day: 8, day_type: Weekday,  weather_condition: Snow, hours_observed: 2,  dry_hours_observed: 3,  avg_trips_per_hour: 3,     avg_trips_per_hour_dry: 0,   demand_index_vs_dry: null, avg_fare_diff_vs_dry: null, tip_pct_diff_vs_dry: null,     fare_diff_x_trips: null,   tip_diff_x_tip_trips: null}
+        - {pickup_borough: Bronx,     hour_of_day: 8, day_type: All days, weather_condition: Dry,  hours_observed: 3,  dry_hours_observed: 3,  avg_trips_per_hour: 0,     avg_trips_per_hour_dry: 0,   demand_index_vs_dry: null, avg_fare_diff_vs_dry: null, tip_pct_diff_vs_dry: null,     fare_diff_x_trips: null,   tip_diff_x_tip_trips: null}
+        - {pickup_borough: Bronx,     hour_of_day: 8, day_type: All days, weather_condition: Snow, hours_observed: 2,  dry_hours_observed: 3,  avg_trips_per_hour: 3,     avg_trips_per_hour_dry: 0,   demand_index_vs_dry: null, avg_fare_diff_vs_dry: null, tip_pct_diff_vs_dry: null,     fare_diff_x_trips: null,   tip_diff_x_tip_trips: null}
+
+  - name: weather_condition_classification
+    description: Snow wins over rain; 2.5 mm is Moderate and 7.6 mm is still Moderate (heavy is above it); zero precipitation is Dry.
+    model: dim_weather_hour
+    given:
+      - input: ref('silver_weather_hourly')
+        rows:
+          - {weather_hour: "2026-01-01 00:00:00", precipitation_mm: 0.0, snowfall_cm: 0.0, temperature_c: -1.0}
+          - {weather_hour: "2026-01-01 01:00:00", precipitation_mm: 0.1, snowfall_cm: 0.0, temperature_c: 0.0}
+          - {weather_hour: "2026-01-01 02:00:00", precipitation_mm: 2.5, snowfall_cm: 0.0, temperature_c: 12.0}
+          - {weather_hour: "2026-01-01 03:00:00", precipitation_mm: 4.0, snowfall_cm: 0.7, temperature_c: 25.0}
+          - {weather_hour: "2026-01-01 04:00:00", precipitation_mm: 7.6, snowfall_cm: 0.0, temperature_c: 5.0}
+          - {weather_hour: "2026-01-01 05:00:00", precipitation_mm: 7.7, snowfall_cm: 0.0, temperature_c: 5.0}
+    expect:
+      rows:
+        - {weather_hour: "2026-01-01 00:00:00", weather_condition: Dry,           temperature_band: "1. Below 0°C"}
+        - {weather_hour: "2026-01-01 01:00:00", weather_condition: Light rain,    temperature_band: "2. 0-10°C"}
+        - {weather_hour: "2026-01-01 02:00:00", weather_condition: Moderate rain, temperature_band: "3. 10-20°C"}
+        - {weather_hour: "2026-01-01 03:00:00", weather_condition: Snow,          temperature_band: "4. 20°C+"}
+        - {weather_hour: "2026-01-01 04:00:00", weather_condition: Moderate rain, temperature_band: "2. 0-10°C"}
+        - {weather_hour: "2026-01-01 05:00:00", weather_condition: Heavy rain,    temperature_band: "2. 0-10°C"}

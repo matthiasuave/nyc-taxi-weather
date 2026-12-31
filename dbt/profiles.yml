@@ -1,0 +1,20 @@
+nyc_taxi_weather:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('DUCKDB_PATH', '../data/warehouse.duckdb') }}"
+      threads: 4
+      settings:
+        memory_limit: "{{ env_var('DUCKDB_MEMORY_LIMIT', '4GB') }}"
+    # Read-only target for the dashboard: queries go through the semantic layer
+    # without taking DuckDB's write lock, so `make build` can run while the app is open.
+    app:
+      type: duckdb
+      path: ":memory:"
+      database: warehouse
+      attach:
+        - path: "{{ env_var('DUCKDB_PATH', '../data/warehouse.duckdb') }}"
+          alias: warehouse
+          read_only: true
+      threads: 1

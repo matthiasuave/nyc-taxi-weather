@@ -1,0 +1,5 @@
+{
+  // Use the project venv (dbt-core + dbt-duckdb), not a global Python.
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+  "dbt.dbtPythonPathOverride": "${workspaceFolder}/.venv/bin/python"
+}

@@ -1,0 +1,14 @@
+# CI sketch: build and test the whole pipeline on one month of data on every PR.
+# Not yet exercised on GitHub. See "Decisions and known gaps" in the README.
+name: ci
+on: [pull_request, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: make setup
+      - run: make test
+      - run: make pipeline N_MONTHS=1

@@ -1,0 +1,26 @@
+version: 2
+
+# The landing zone (written by el/extract_load.py) is the storage layer.
+# dbt-duckdb reads the files in place via `external_location`.
+sources:
+  - name: landing
+    description: Raw files landed by el/extract_load.py, byte-for-byte as served by each source.
+    tables:
+      - name: yellow_trips
+        description: NYC TLC yellow taxi trip records, one parquet file per month.
+        meta:
+          external_location: >-
+            read_parquet('{{ env_var("LANDING_DIR", "../data/landing") }}/trips/yellow_tripdata_*.parquet',
+                         filename = true, union_by_name = true)
+      - name: taxi_zones
+        description: NYC TLC taxi zone lookup (LocationID -> Borough, Zone, service_zone).
+        meta:
+          external_location: >-
+            read_csv('{{ env_var("LANDING_DIR", "../data/landing") }}/zones/taxi_zone_lookup.csv',
+                     header = true, all_varchar = true, filename = true)
+      - name: weather_responses
+        description: Raw Open-Meteo archive API JSON responses, one file per month.
+        meta:
+          external_location: >-
+            read_json('{{ env_var("LANDING_DIR", "../data/landing") }}/weather/open_meteo_hourly_*.json',
+                      filename = true, format = 'auto')

@@ -1,0 +1,11 @@
+version: 2
+models:
+  - name: time_spine_hourly
+    description: Hourly time spine for MetricFlow.
+    config:
+      schema: gold
+    time_spine:
+      standard_granularity_column: date_hour
+    columns:
+      - name: date_hour
+        granularity: hour

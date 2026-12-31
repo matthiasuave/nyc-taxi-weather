@@ -1,0 +1,34 @@
+version: 2
+
+models:
+  - name: bronze_yellow_trips
+    description: >
+      Yellow taxi trips as loaded: original TLC column names and parquet types,
+      every row kept. Adds `_source_file`, `_source_period` (the month the file
+      claims to cover) and `_loaded_at`.
+    columns:
+      - name: _source_file
+        data_tests: [not_null]
+      - name: _source_period
+        description: First day of the month encoded in the file name. Used in silver to catch out-of-period timestamps.
+        data_tests: [not_null]
+      - name: trip_distance
+        description: Miles. Silver casts it to decimal(10, 2); this test guards that the cast loses nothing.
+        data_tests:
+          - dbt_utils.expression_is_true:
+              arguments:
+                expression: "= round(trip_distance, 2)"
+
+  - name: bronze_taxi_zones
+    description: Zone lookup as loaded, all VARCHAR.
+    columns:
+      - name: LocationID
+        data_tests: [not_null, unique]
+
+  - name: bronze_weather_hourly
+    description: >
+      Hourly weather from the Open-Meteo archive API, one row per (file, hour).
+      `time` is local wall-clock time in America/New_York, as requested.
+    columns:
+      - name: time
+        data_tests: [not_null]

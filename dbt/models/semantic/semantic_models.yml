@@ -1,0 +1,336 @@
+version: 2
+
+# dbt semantic layer (MetricFlow) on top of gold.
+# Entities are join keys. pickup_borough and weather_hour are shared by the fact,
+# the mart and the dimensions, so any metric can be grouped by any borough or
+# weather column.
+
+semantic_models:
+  - name: trips
+    description: One row per clean yellow taxi trip (gold.fct_yellow_trips).
+    model: ref('fct_yellow_trips')
+    defaults:
+      agg_time_dimension: pickup_hour
+    entities:
+      - name: trip
+        type: primary
+        expr: trip_id
+      - name: pickup_borough
+        type: foreign
+      - name: weather_hour
+        type: foreign
+        expr: pickup_hour
+    dimensions:
+      - name: pickup_hour
+        type: time
+        type_params: { time_granularity: hour }
+      - name: payment_type_name
+        type: categorical
+      - name: vendor_name
+        type: categorical
+      - name: rate_code_name
+        type: categorical
+      - name: is_weekend
+        type: categorical
+      - name: is_reversed
+        type: categorical
+    measures:
+      - name: trip_count
+        description: All clean trips, including later-reversed ones (demand).
+        agg: sum
+        expr: "1"
+      - name: fare_trip_count
+        description: Trips used for fare metrics (not reversed).
+        agg: sum
+        expr: "case when not is_reversed then 1 else 0 end"
+      - name: fare_amount
+        description: Base fare (fare_amount) of non-reversed trips, USD.
+        agg: sum
+        expr: "case when not is_reversed then fare_amount else 0 end"
+      - name: tip_amount
+        description: Tips on tip-eligible trips (card, rate code known, not reversed, not an outlier).
+        agg: sum
+        expr: "case when is_tip_eligible then tip_amount else 0 end"
+      - name: tip_base_fare
+        description: Fare on tip-eligible trips; denominator of tip %.
+        agg: sum
+        expr: "case when is_tip_eligible then fare_amount else 0 end"
+      - name: tip_eligible_trip_count
+        description: Number of tip-eligible trips (sample size behind tip_pct).
+        agg: sum
+        expr: "case when is_tip_eligible then 1 else 0 end"
+
+  - name: borough_hours
+    description: >
+      One row per borough-hour, including hours with no trips. Only used as the
+      denominator of avg_trips_per_hour.
+    model: ref('mart_borough_hourly_demand')
+    defaults:
+      agg_time_dimension: borough_hour_at
+    entities:
+      - name: borough_hour
+        type: primary
+        expr: "pickup_borough || '|' || cast(weather_hour as varchar)"
+      - name: pickup_borough
+        type: foreign
+      - name: weather_hour
+        type: foreign
+    dimensions:
+      - name: borough_hour_at
+        type: time
+        expr: weather_hour
+        type_params: { time_granularity: hour }
+    measures:
+      - name: borough_hour_count
+        description: Number of borough-hours observed.
+        agg: sum
+        expr: "1"
+
+  - name: weather_effect_vs_dry
+    description: >
+      Each cell compared with its dry baseline (gold.rpt_weather_effect_vs_dry).
+      Always filter on weather_cell__day_type: 'All days' repeats Weekday and Weekend.
+    model: ref('rpt_weather_effect_vs_dry')
+    defaults:
+      agg_time_dimension: period_start_at
+    entities:
+      - name: weather_cell
+        type: primary
+        expr: "pickup_borough || '|' || hour_of_day || '|' || day_type || '|' || weather_condition"
+      - name: pickup_borough
+        type: foreign
+    dimensions:
+      - name: period_start_at
+        type: time
+        type_params: { time_granularity: hour }
+      - name: hour_of_day
+        type: categorical
+      - name: day_type
+        type: categorical
+      - name: weather_condition
+        type: categorical
+      - name: hours_observed
+        description: Weather-hours behind the cell; filter on it to drop thin samples.
+        type: categorical
+      - name: dry_hours_observed
+        description: Hours behind the cell's dry baseline.
+        type: categorical
+    measures:
+      - name: cell_demand
+        description: Sum of the cells' avg_trips_per_hour.
+        agg: sum
+        expr: avg_trips_per_hour
+      - name: cell_demand_dry
+        description: Sum of the cells' dry-baseline avg_trips_per_hour.
+        agg: sum
+        expr: avg_trips_per_hour_dry
+      - name: cell_fare_diff_x_trips
+        agg: sum
+        expr: fare_diff_x_trips
+      - name: cell_trip_count
+        agg: sum
+        expr: trip_count
+      - name: cell_tip_diff_x_tip_trips
+        agg: sum
+        expr: tip_diff_x_tip_trips
+      - name: cell_tip_eligible_trip_count
+        agg: sum
+        expr: tip_eligible_trip_count
+
+  - name: boroughs
+    model: ref('dim_borough')
+    entities:
+      - name: pickup_borough
+        type: primary
+        expr: borough
+    dimensions:
+      - name: borough
+        type: categorical
+      - name: is_nyc_borough
+        type: categorical
+
+  - name: weather
+    model: ref('dim_weather_hour')
+    entities:
+      - name: weather_hour
+        type: primary
+    dimensions:
+      - name: weather_condition
+        type: categorical
+      - name: temperature_band
+        type: categorical
+      - name: hour_of_day
+        type: categorical
+      - name: day_type
+        type: categorical
+
+metrics:
+  - name: trips
+    label: Trips
+    description: Number of clean taxi trips (pickups).
+    type: simple
+    type_params:
+      # A borough-hour with no pickups has 0 trips, not null.
+      measure:
+        name: trip_count
+        fill_nulls_with: 0
+
+  - name: avg_trips_per_hour
+    label: Demand (trips per borough-hour)
+    description: >
+      Trips / borough-hours, zero-trip hours included. Group by pickup_borough;
+      without it this is per borough-hour, not per city-hour.
+    type: ratio
+    type_params:
+      numerator: trips
+      denominator: borough_hours_observed
+
+  - name: borough_hours_observed
+    label: Borough-hours observed
+    description: Sample size behind avg_trips_per_hour.
+    type: simple
+    type_params:
+      measure: borough_hour_count
+
+  - name: fare_revenue
+    label: Fare revenue (USD)
+    type: simple
+    type_params:
+      measure: fare_amount
+
+  - name: avg_fare
+    label: Average fare (USD)
+    description: Mean base fare (fare_amount) of non-reversed trips.
+    type: ratio
+    type_params:
+      numerator: fare_revenue
+      denominator: fare_trips
+
+  - name: fare_trips
+    label: Trips counted for fares
+    type: simple
+    type_params:
+      measure: fare_trip_count
+
+  - name: tips
+    label: Tips (USD, eligible trips)
+    type: simple
+    type_params:
+      measure: tip_amount
+
+  - name: tip_base
+    label: Fare on tip-eligible trips (USD)
+    type: simple
+    type_params:
+      measure: tip_base_fare
+
+  - name: tip_eligible_trips
+    label: Tip-eligible trips
+    type: simple
+    type_params:
+      measure: tip_eligible_trip_count
+
+  - name: tip_pct
+    label: Tip % of fare
+    description: Sum of tips divided by sum of fare, over tip-eligible trips.
+    type: ratio
+    type_params:
+      numerator: tips
+      denominator: tip_base
+
+  # ---- Comparisons with dry weather: sum / sum over the selected cells ----
+  - name: vs_dry_demand
+    label: Demand, summed over cells (trips per hour)
+    type: simple
+    type_params:
+      measure: cell_demand
+
+  - name: vs_dry_demand_dry
+    label: Dry-baseline demand, summed over cells (trips per hour)
+    type: simple
+    type_params:
+      measure: cell_demand_dry
+
+  - name: vs_dry_fare_diff_x_trips
+    label: Fare difference vs dry x trips (USD)
+    type: simple
+    type_params:
+      measure: cell_fare_diff_x_trips
+
+  - name: vs_dry_trips
+    label: Trips in compared cells
+    type: simple
+    type_params:
+      measure: cell_trip_count
+
+  - name: vs_dry_tip_diff_x_tip_trips
+    label: Tip % difference vs dry x tip-eligible trips
+    type: simple
+    type_params:
+      measure: cell_tip_diff_x_tip_trips
+
+  - name: vs_dry_tip_eligible_trips
+    label: Tip-eligible trips in compared cells
+    type: simple
+    type_params:
+      measure: cell_tip_eligible_trip_count
+
+  - name: demand_index_vs_dry
+    label: Demand index vs dry
+    description: Demand / dry-baseline demand. 1.10 = 10% more trips than in dry weather.
+    type: ratio
+    type_params:
+      numerator: vs_dry_demand
+      denominator: vs_dry_demand_dry
+
+  - name: demand_change_vs_dry
+    label: Demand change vs dry
+    description: demand_index_vs_dry - 1 (-0.10 = 10% fewer trips).
+    type: derived
+    type_params:
+      expr: demand_index_vs_dry - 1
+      metrics:
+        - name: demand_index_vs_dry
+
+  - name: fare_change_vs_dry
+    label: Average fare change vs dry (USD)
+    description: Trip-weighted mean difference from the dry baseline's average fare.
+    type: ratio
+    type_params:
+      numerator: vs_dry_fare_diff_x_trips
+      denominator: vs_dry_trips
+
+  - name: tip_change_vs_dry
+    label: Tip % change vs dry (fraction)
+    description: Tip-eligible-trip-weighted mean difference from the dry baseline's tip % (0.01 = 1 percentage point).
+    type: ratio
+    type_params:
+      numerator: vs_dry_tip_diff_x_tip_trips
+      denominator: vs_dry_tip_eligible_trips
+
+saved_queries:
+  - name: weather_effect_by_borough_hour
+    description: >
+      The exercise question: how does weather affect demand, average fare and
+      tip %, by pickup borough and hour of day?
+    query_params:
+      metrics: [avg_trips_per_hour, avg_fare, tip_pct, trips, borough_hours_observed]
+      group_by:
+        - "Dimension('pickup_borough__borough')"
+        - "Dimension('weather_hour__hour_of_day')"
+        - "Dimension('weather_hour__weather_condition')"
+      where:
+        - "{{ Dimension('pickup_borough__is_nyc_borough') }} = true"
+
+  - name: weather_effect_vs_dry_by_borough
+    description: >
+      Headline answer: each weather condition compared with dry weather at the
+      same borough, hour of day and day type, rolled up per borough.
+    query_params:
+      metrics: [demand_change_vs_dry, fare_change_vs_dry, tip_change_vs_dry]
+      group_by:
+        - "Dimension('pickup_borough__borough')"
+        - "Dimension('weather_cell__weather_condition')"
+      where:
+        - "{{ Dimension('weather_cell__day_type') }} = 'All days'"
+        - "{{ Dimension('pickup_borough__is_nyc_borough') }} = true"

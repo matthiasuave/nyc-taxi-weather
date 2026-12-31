@@ -1,0 +1,199 @@
+version: 2
+
+models:
+  - name: silver_trips_validated
+    description: >
+      Internal model: every bronze trip row, renamed (snake_case), typed
+      (money as DECIMAL(10,2)), keyed and assigned at most one `reject_reason`.
+      It exists so that clean and rejected rows come from one evaluation and
+      always reconcile to bronze.
+    columns:
+      - name: reject_reason
+        description: First failing data-quality rule, or null if the row is clean.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [missing_timestamp, duplicate, negative_amount, pickup_outside_file_period,
+                         dropoff_before_pickup, zero_duration, duration_too_long, unknown_location_id,
+                         zero_fare, implausible_fare, implausible_distance]
+
+  - name: silver_yellow_trips
+    description: >
+      Clean yellow taxi trips. Grain: one row per trip (`trip_id`). Contains only
+      rows that passed every rule in `silver_trips_validated`; plausible-but-odd
+      rows are kept and flagged (`is_reversed`, `has_missing_trip_metadata`).
+    columns:
+      - name: trip_id
+        description: md5 of all business columns. The TLC feed has no natural trip key, so identical rows are treated as duplicates.
+        data_tests: [unique, not_null]
+      - name: pickup_at
+        description: Meter engaged, local NYC wall-clock time (naive timestamp, as published).
+        data_tests: [not_null]
+      - name: dropoff_at
+        data_tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              arguments:
+                expression: "> pickup_at"
+      - name: pickup_hour
+        description: pickup_at truncated to the hour; join key to weather.
+        data_tests: [not_null]
+      - name: pickup_location_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('silver_taxi_zones')
+                field: location_id
+      - name: dropoff_location_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('silver_taxi_zones')
+                field: location_id
+      - name: payment_type_id
+        description: "TLC payment code (see seed payment_types). 0 = flex fare / not recorded, ~28% of rows in 2026."
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('payment_types')
+                field: payment_type_id
+      - name: fare_amount
+        description: Base fare in USD, before tips, tolls and surcharges. Metered, flat or upfront depending on rate code.
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                inclusive: false
+      - name: tip_amount
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+      - name: is_reversed
+        description: >
+          True when a matching negative-amount row (refund / void / dispute)
+          exists for this trip. The trip counts towards demand, but is excluded
+          from fare and tip metrics.
+      - name: is_tip_outlier
+        description: tip_amount > fare_amount and > var tip_outlier_floor ($20). Kept, but excluded from tip metrics.
+      - name: is_tip_eligible
+        description: Credit-card payment, known rate code (99 never records a tip), not reversed, not a tip outlier. Cash tips are not captured by the meter, so tip % is computed on these trips only.
+      - name: has_missing_trip_metadata
+        description: passenger_count or rate_code_id is null (common on flex-fare rows). Kept; these are real trips.
+
+  - name: silver_yellow_trip_rejects
+    description: >
+      Quarantine. Every trip row that failed a rule, with `reject_reason`. Not
+      used by gold; used for monitoring (see tests/assert_trip_reject_rate_below_threshold.sql)
+      and audit/replay.
+    columns:
+      - name: reject_reason
+        data_tests: [not_null]
+
+  - name: silver_taxi_zones
+    description: Typed zone lookup. Borough "N/A" (zone 265) becomes "Outside NYC"; zone 264 becomes "Unknown".
+    columns:
+      - name: location_id
+        data_tests: [unique, not_null]
+      - name: borough
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [Manhattan, Brooklyn, Queens, Bronx, Staten Island, EWR, Unknown, Outside NYC]
+
+  - name: silver_weather_hourly
+    description: >
+      Typed hourly weather for a single point in lower Manhattan. Grain: one row
+      per local wall-clock hour (`weather_hour`).
+    columns:
+      - name: weather_hour
+        data_tests:
+          - unique
+          - not_null
+          # Every hour follows the previous one: a gap would drop that hour's trips from gold.
+          - dbt_utils.sequential_values:
+              arguments:
+                interval: 1
+                datepart: hour
+      - name: precipitation_mm
+        description: Total precipitation (rain + showers + snow water equivalent) in the preceding hour, mm.
+        data_tests: [not_null]
+      - name: snowfall_cm
+        data_tests: [not_null]
+      - name: temperature_c
+        data_tests: [not_null]
+
+unit_tests:
+  - name: trip_reject_rules
+    description: >
+      One hand-made row per rule in macros/trip_rules.sql (trip_reject_reason),
+      plus: exact duplicates keep one row, a refund row rejects itself and flags
+      its original as reversed, and the first failing rule wins.
+    model: silver_trips_validated
+    given:
+      - input: ref('silver_taxi_zones')
+        rows:
+          - {location_id: 1}
+          - {location_id: 2}
+      - input: ref('bronze_yellow_trips')
+        rows:
+          # clean original, and the refund row that mirrors it
+          - {VendorID: 2, tpep_pickup_datetime: "2026-01-10 10:00:00", tpep_dropoff_datetime: "2026-01-10 10:15:00", PULocationID: 1, DOLocationID: 2, fare_amount: 20, total_amount: 25, trip_distance: 3, _source_file: f, _source_period: "2026-01-01"}
+          - {VendorID: 2, tpep_pickup_datetime: "2026-01-10 10:00:00", tpep_dropoff_datetime: "2026-01-10 10:15:00", PULocationID: 1, DOLocationID: 2, fare_amount: -20, total_amount: -25, trip_distance: 3, _source_file: f, _source_period: "2026-01-01"}
+          # exact duplicates
+          - {VendorID: 2, tpep_pickup_datetime: "2026-01-10 11:00:00", tpep_dropoff_datetime: "2026-01-10 11:10:00", PULocationID: 1, DOLocationID: 2, fare_amount: 15, total_amount: 18, trip_distance: 2, _source_file: f, _source_period: "2026-01-01"}
+          - {VendorID: 2, tpep_pickup_datetime: "2026-01-10 11:00:00", tpep_dropoff_datetime: "2026-01-10 11:10:00", PULocationID: 1, DOLocationID: 2, fare_amount: 15, total_amount: 18, trip_distance: 2, _source_file: f, _source_period: "2026-01-01"}
+          # one row per remaining rule
+          - {VendorID: 2, tpep_pickup_datetime: null, tpep_dropoff_datetime: "2026-01-10 12:10:00", PULocationID: 1, DOLocationID: 2, fare_amount: 11, total_amount: 14, trip_distance: 2, _source_file: f, _source_period: "2026-01-01"}
+          - {VendorID: 2, tpep_pickup_datetime: "2025-12-31 23:50:00", tpep_dropoff_datetime: "2026-01-01 00:05:00", PULocationID: 1, DOLocationID: 2, fare_amount: 12, total_amount: 15, trip_distance: 2, _source_file: f, _source_period: "2026-01-01"}
+          - {VendorID: 2, tpep_pickup_datetime: "2026-01-10 13:00:00", tpep_dropoff_datetime: "2026-01-10 12:50:00", PULocationID: 1, DOLocationID: 2, fare_amount: 13, total_amount: 16, trip_distance: 2, _source_file: f, _source_period: "2026-01-01"}
+          - {VendorID: 2, tpep_pickup_datetime: "2026-01-10 14:00:00", tpep_dropoff_datetime: "2026-01-10 14:00:00", PULocationID: 1, DOLocationID: 2, fare_amount: 14, total_amount: 17, trip_distance: 2, _source_file: f, _source_period: "2026-01-01"}
+          - {VendorID: 2, tpep_pickup_datetime: "2026-01-10 01:00:00", tpep_dropoff_datetime: "2026-01-10 14:00:00", PULocationID: 1, DOLocationID: 2, fare_amount: 16, total_amount: 19, trip_distance: 2, _source_file: f, _source_period: "2026-01-01"}
+          - {VendorID: 2, tpep_pickup_datetime: "2026-01-10 15:00:00", tpep_dropoff_datetime: "2026-01-10 15:10:00", PULocationID: 999, DOLocationID: 2, fare_amount: 17, total_amount: 20, trip_distance: 2, _source_file: f, _source_period: "2026-01-01"}
+          - {VendorID: 2, tpep_pickup_datetime: "2026-01-10 16:00:00", tpep_dropoff_datetime: "2026-01-10 16:10:00", PULocationID: 1, DOLocationID: 2, fare_amount: 0, total_amount: 3, trip_distance: 2, _source_file: f, _source_period: "2026-01-01"}
+          - {VendorID: 2, tpep_pickup_datetime: "2026-01-10 17:00:00", tpep_dropoff_datetime: "2026-01-10 17:10:00", PULocationID: 1, DOLocationID: 2, fare_amount: 1500, total_amount: 1503, trip_distance: 2, _source_file: f, _source_period: "2026-01-01"}
+          - {VendorID: 2, tpep_pickup_datetime: "2026-01-10 18:00:00", tpep_dropoff_datetime: "2026-01-10 18:10:00", PULocationID: 1, DOLocationID: 2, fare_amount: 18, total_amount: 21, trip_distance: 300, _source_file: f, _source_period: "2026-01-01"}
+          # zero duration AND zero fare: the earlier rule wins
+          - {VendorID: 2, tpep_pickup_datetime: "2026-01-10 19:00:00", tpep_dropoff_datetime: "2026-01-10 19:00:00", PULocationID: 1, DOLocationID: 2, fare_amount: 0, total_amount: 0, trip_distance: 0, _source_file: f, _source_period: "2026-01-01"}
+    expect:
+      rows:
+        - {pickup_at: "2026-01-10 10:00:00", fare_amount: 20,   reject_reason: null,                         is_reversed: true}
+        - {pickup_at: "2026-01-10 10:00:00", fare_amount: -20,  reject_reason: negative_amount,              is_reversed: false}
+        - {pickup_at: "2026-01-10 11:00:00", fare_amount: 15,   reject_reason: null,                         is_reversed: false}
+        - {pickup_at: "2026-01-10 11:00:00", fare_amount: 15,   reject_reason: duplicate,                    is_reversed: false}
+        - {pickup_at: null,                  fare_amount: 11,   reject_reason: missing_timestamp,            is_reversed: false}
+        - {pickup_at: "2025-12-31 23:50:00", fare_amount: 12,   reject_reason: pickup_outside_file_period,   is_reversed: false}
+        - {pickup_at: "2026-01-10 13:00:00", fare_amount: 13,   reject_reason: dropoff_before_pickup,        is_reversed: false}
+        - {pickup_at: "2026-01-10 14:00:00", fare_amount: 14,   reject_reason: zero_duration,                is_reversed: false}
+        - {pickup_at: "2026-01-10 01:00:00", fare_amount: 16,   reject_reason: duration_too_long,            is_reversed: false}
+        - {pickup_at: "2026-01-10 15:00:00", fare_amount: 17,   reject_reason: unknown_location_id,          is_reversed: false}
+        - {pickup_at: "2026-01-10 16:00:00", fare_amount: 0,    reject_reason: zero_fare,                    is_reversed: false}
+        - {pickup_at: "2026-01-10 17:00:00", fare_amount: 1500, reject_reason: implausible_fare,             is_reversed: false}
+        - {pickup_at: "2026-01-10 18:00:00", fare_amount: 18,   reject_reason: implausible_distance,         is_reversed: false}
+        - {pickup_at: "2026-01-10 19:00:00", fare_amount: 0,    reject_reason: zero_duration,                is_reversed: false}
+
+  - name: tip_eligibility
+    description: The tip rules in macros/trip_rules.sql (is_tip_outlier, is_tip_eligible).
+    model: silver_yellow_trips
+    given:
+      - input: ref('silver_trips_validated')
+        rows:
+          - {trip_id: card,          payment_type_id: 1, rate_code_id: 1,    fare_amount: 20, tip_amount: 4,   is_reversed: false}
+          - {trip_id: cash,          payment_type_id: 2, rate_code_id: 1,    fare_amount: 20, tip_amount: 0,   is_reversed: false}
+          - {trip_id: rate_99,       payment_type_id: 1, rate_code_id: 99,   fare_amount: 20, tip_amount: 0,   is_reversed: false}
+          - {trip_id: rate_missing,  payment_type_id: 1, rate_code_id: null, fare_amount: 20, tip_amount: 0,   is_reversed: false}
+          - {trip_id: reversed,      payment_type_id: 1, rate_code_id: 1,    fare_amount: 20, tip_amount: 4,   is_reversed: true}
+          - {trip_id: keyed_in_tip,  payment_type_id: 1, rate_code_id: 1,    fare_amount: 3,  tip_amount: 453, is_reversed: false}
+          - {trip_id: big_small_tip, payment_type_id: 1, rate_code_id: 1,    fare_amount: 10, tip_amount: 15,  is_reversed: false}
+    expect:
+      rows:
+        - {trip_id: card,          is_tip_outlier: false, is_tip_eligible: true}
+        - {trip_id: cash,          is_tip_outlier: false, is_tip_eligible: false}
+        - {trip_id: rate_99,       is_tip_outlier: false, is_tip_eligible: false}
+        - {trip_id: rate_missing,  is_tip_outlier: false, is_tip_eligible: false}
+        - {trip_id: reversed,      is_tip_outlier: false, is_tip_eligible: false}
+        - {trip_id: keyed_in_tip,  is_tip_outlier: true,  is_tip_eligible: false}
+        - {trip_id: big_small_tip, is_tip_outlier: false, is_tip_eligible: true}

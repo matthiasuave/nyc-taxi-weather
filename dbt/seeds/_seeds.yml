@@ -1,0 +1,17 @@
+version: 2
+seeds:
+  - name: payment_types
+    description: "Payment type codes from the [TLC yellow trip data dictionary](https://www.nyc.gov/assets/tlc/downloads/pdf/data_dictionary_trip_records_yellow.pdf) (2025+ revision, which added 0 = Flex fare)."
+    columns:
+      - name: payment_type_id
+        data_tests: [unique, not_null]
+  - name: rate_codes
+    description: "Rate code lookup from the [TLC yellow trip data dictionary](https://www.nyc.gov/assets/tlc/downloads/pdf/data_dictionary_trip_records_yellow.pdf)."
+    columns:
+      - name: rate_code_id
+        data_tests: [unique, not_null]
+  - name: vendors
+    description: "Technology provider (TPEP vendor) lookup from the [TLC yellow trip data dictionary](https://www.nyc.gov/assets/tlc/downloads/pdf/data_dictionary_trip_records_yellow.pdf)."
+    columns:
+      - name: vendor_id
+        data_tests: [unique, not_null]
