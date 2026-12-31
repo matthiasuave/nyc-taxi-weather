@@ -4,6 +4,9 @@ Three months (Jan–Mar 2026) of NYC yellow taxi trips (11.1M rows), the TLC zon
 Open-Meteo weather, modelled in dbt (bronze → silver → gold) on DuckDB. A Streamlit page answers:
 *How does weather affect taxi demand, average fare and tip percentage, by pickup borough and hour of day?*
 
+**Live dashboard:** https://nyc-taxi-weather-lv57mdcgse5vgegora47gj.streamlit.app/ (reads the checked snapshot;
+`make all` runs the same page locally on the live semantic layer).
+
 Sources: [TLC trip record data](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page) (yellow trips and
 the zone lookup; codes and columns from the [yellow trip data dictionary](https://www.nyc.gov/assets/tlc/downloads/pdf/data_dictionary_trip_records_yellow.pdf))
 and the [Open-Meteo historical weather API](https://open-meteo.com/en/docs/historical-weather-api).
